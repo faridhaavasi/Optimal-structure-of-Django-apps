@@ -1,0 +1,210 @@
+name: Django CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: ['v*']
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pytest
+        env:
+          SECRET_KEY: ci-secret-key
+          DEBUG: "False"
+          ALLOWED_HOSTS: localhost,127.0.0.1
+        run: pytest
+
+  build:
+    if: github.event_name == 'push'
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load Docker env
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          env_path = Path(".env")
+          values = {}
+          if env_path.exists():
+            for raw in env_path.read_text().splitlines():
+              line = raw.strip()
+              if not line or line.startswith("#") or "=" not in line:
+                continue
+              key, val = line.split("=", 1)
+              key = key.strip()
+              val = val.strip().strip('"').strip("'")
+              values[key] = val
+
+          def pick(name, default=""):
+            return values.get(name, os.environ.get(name, default))
+
+          out = {
+            "DOCKER_REGISTRY": pick("DOCKER_REGISTRY", ""),
+            "DOCKER_USERNAME": pick("DOCKER_USERNAME", ""),
+            "DOCKER_PASSWORD": pick("DOCKER_PASSWORD", ""),
+            "DOCKER_IMAGE": pick("DOCKER_IMAGE", "django-backend"),
+          }
+          github_env = os.environ["GITHUB_ENV"]
+          with open(github_env, "a", encoding="utf-8") as f:
+            for k, v in out.items():
+              f.write(f"{k}={v}\n")
+          PY
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Login to registry
+        if: env.DOCKER_REGISTRY != ''
+        uses: docker/login-action@v2
+        with:
+          registry: ${{ env.DOCKER_REGISTRY }}
+          username: ${{ env.DOCKER_USERNAME }}
+          password: ${{ env.DOCKER_PASSWORD }}
+
+      - name: Determine image tags
+        id: set_tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "GITHUB_REF=${GITHUB_REF}"
+          echo "GITHUB_SHA=${GITHUB_SHA}"
+          
+          # Check if Docker registry is configured
+          if [[ -z "${DOCKER_REGISTRY:-}" ]]; then
+            echo "DOCKER_REGISTRY is empty, skipping push"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "tags=${DOCKER_IMAGE:-django-backend}:local" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          
+          echo "push=true" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            echo "tags=${DOCKER_REGISTRY}/${DOCKER_IMAGE}:${TAG},${DOCKER_REGISTRY}/${DOCKER_IMAGE}:latest" >> "$GITHUB_OUTPUT"
+          else
+            SHORT_SHA="${GITHUB_SHA:0:8}"
+            echo "tags=${DOCKER_REGISTRY}/${DOCKER_IMAGE}:latest,${DOCKER_REGISTRY}/${DOCKER_IMAGE}:${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build and push image
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: ${{ steps.set_tags.outputs.push == 'true' }}
+          tags: ${{ steps.set_tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  build-pr:
+    if: ${{ github.event_name == 'pull_request' }}
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load Docker env
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import os
+          from pathlib import Path
+
+          env_path = Path(".env")
+          values = {}
+          if env_path.exists():
+            for raw in env_path.read_text().splitlines():
+              line = raw.strip()
+              if not line or line.startswith("#") or "=" not in line:
+                continue
+              key, val = line.split("=", 1)
+              key = key.strip()
+              val = val.strip().strip('"').strip("'")
+              values[key] = val
+
+          def pick(name, default=""):
+            return values.get(name, os.environ.get(name, default))
+
+          out = {
+            "DOCKER_REGISTRY": pick("DOCKER_REGISTRY", ""),
+            "DOCKER_USERNAME": pick("DOCKER_USERNAME", ""),
+            "DOCKER_PASSWORD": pick("DOCKER_PASSWORD", ""),
+            "DOCKER_IMAGE": pick("DOCKER_IMAGE", "django-backend"),
+          }
+          github_env = os.environ["GITHUB_ENV"]
+          with open(github_env, "a", encoding="utf-8") as f:
+            for k, v in out.items():
+              f.write(f"{k}={v}\n")
+          PY
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v2
+
+      - name: Login to registry
+        if: env.DOCKER_REGISTRY != ''
+        uses: docker/login-action@v2
+        with:
+          registry: ${{ env.DOCKER_REGISTRY }}
+          username: ${{ env.DOCKER_USERNAME }}
+          password: ${{ env.DOCKER_PASSWORD }}
+
+      - name: Determine image tags
+        id: set_tags
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "GITHUB_REF=${GITHUB_REF}"
+          echo "GITHUB_SHA=${GITHUB_SHA}"
+          
+          if [[ -z "${DOCKER_REGISTRY:-}" ]]; then
+            echo "DOCKER_REGISTRY is empty, skipping push"
+            echo "push=false" >> "$GITHUB_OUTPUT"
+            echo "tags=${DOCKER_IMAGE:-django-backend}:pr-local" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          
+          SHORT_SHA="${GITHUB_SHA:0:8}"
+          echo "push=true" >> "$GITHUB_OUTPUT"
+          echo "tags=${DOCKER_REGISTRY}/${DOCKER_IMAGE}:pr-${{ github.event.number }}-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image (PR)
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: ${{ steps.set_tags.outputs.push == 'true' }}
+          tags: ${{ steps.set_tags.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

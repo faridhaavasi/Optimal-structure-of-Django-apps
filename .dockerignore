@@ -1,0 +1,15 @@
+**
+!requirements.txt
+!pytest.ini
+!app/
+!app/**
+!docker/
+!docker/docker-entrypoint.sh
+!docker/docker-entrypoint.prod.sh
+**/.env*
+**/__pycache__/
+**/*.py[cod]
+**/*.sqlite3*
+**/*.log
+app/media/
+app/staticfiles/
